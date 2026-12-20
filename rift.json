@@ -5,8 +5,8 @@
   "tagline": "Walk among the Sun, Earth, Moon, Saturn and Mars.",
   "description": "A small observatory with two entrances for trying out Dreamspace transitions. The scale and orbits are illustrative.",
   "entry": "index.html",
-  "version": "0.1.0",
-  "build": 1,
+  "version": "0.2.0",
+  "build": 2,
   "tags": [
     "observatory",
     "planets",

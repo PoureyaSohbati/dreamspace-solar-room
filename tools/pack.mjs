@@ -5,7 +5,11 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const html = await readFile(join(root, "index.html"), "utf8");
+let html = await readFile(join(root, "index.html"), "utf8");
+for (const [tag,file] of html.matchAll(/<script src="\.\/([\w-]+\.js)"><\/script>/g)) {
+  const script=await readFile(join(root,file),"utf8");
+  html=html.replace(tag,()=>"<script>"+script.replace(/<\/script/gi,"<\\/script")+"</script>");
+}
 const license = await readFile(join(root, "node_modules/three/LICENSE"), "utf8");
 const moduleTag = /<script type="module">([\s\S]*?)<\/script>/;
 const moduleScript = html.match(moduleTag)?.[1];

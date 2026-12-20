@@ -47,13 +47,17 @@
   </nav>
 </div>
 <div id="error" role="alert"></div>
+<!-- rift-traveller -->
+<script src="./rift-view.js"></script>
+<script src="./solar-walk.js"></script>
 <script type="module">
 import * as T from "three";
 
 // This page also runs on its own. In a door, the hub owns the camera until play.
 const root = document.documentElement;
-const embedded = parent !== window && window.name === "dreamspace-portal";
-const tell = (rift, data = {}) => { if (embedded) parent.postMessage({ rift, ...data }, "*"); };
+let receive = () => {}, releaseTouch = () => {};
+const link = RiftView.connect(data => receive(data), { heap:true, onRelease:()=>releaseTouch() });
+const { embedded } = link;
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 const canvas = document.getElementById("solar");
 const controls = document.getElementById("controls");
@@ -64,26 +68,31 @@ let seed = 791;
 function random() { seed = (1664525 * seed + 1013904223) >>> 0; return seed / 4294967296; }
 function fail(error) {
   document.getElementById("error").textContent = "The solar room needs WebGL 2.";
-  tell("error", { message: error.message });
+  link.error(error.message);
 }
 root.dataset.rift = embedded ? "preview" : "play";
-tell("loading");
 
 function makeRoom() {
   const renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: "low-power" });
   const scene = new T.Scene();
   scene.background = new T.Color(0x050919);
   const camera = new T.PerspectiveCamera(58, 1, .035, 60);
-  function resize() {
-    const w = Math.max(innerWidth, 1), h = Math.max(innerHeight, 1);
+  let width, height, density;
+  function sizeForFrame(keepLens) {
+    const w = innerWidth, h = innerHeight;
+    // A sandbox can start at zero size, without a subsequent resize event.
+    if (w < 2 || h < 2) return false;
+    if (w === width && h === height && density === devicePixelRatio) return true;
+    width=w; height=h; density=devicePixelRatio;
     // One small drawing buffer for both sides of the rift. Never resize on entry.
     const scale = Math.min(devicePixelRatio, 1280 / Math.max(w,h), Math.sqrt(900000 / (w*h)));
     renderer.setSize(Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)), false);
-    camera.aspect = w / h;
-    camera.updateProjectionMatrix();
+    if (!keepLens) {
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    }
+    return true;
   }
-  resize();
-  addEventListener("resize", resize);
   const time = { value:0 };
   const star = new T.Vector3(0, 3.36, 0);
   const bodies = [];
@@ -166,7 +175,8 @@ function makeRoom() {
   }
   stardust.setAttribute("position",new T.Float32BufferAttribute(points,3));
   stardust.setAttribute("color",new T.Float32BufferAttribute(colors,3));
-  scene.add(new T.Points(stardust,new T.PointsMaterial({size:1.35,sizeAttenuation:false,vertexColors:true,transparent:true,opacity:.82})));
+  const stars = new T.Points(stardust,new T.PointsMaterial({size:1.35,sizeAttenuation:false,vertexColors:true,transparent:true,opacity:.82}));
+  scene.add(stars);
 
   // The floor and brass meridians give the walk a clear horizon and scale.
   const floor = mesh(new T.CircleGeometry(10.3, 128), paint(`
@@ -342,6 +352,9 @@ function makeRoom() {
   }
 
   function draw(elapsed) {
+    // The distant sky must enclose the eye even outside the observatory.
+    sky.position.copy(camera.position);
+    stars.position.copy(camera.position);
     time.value = elapsed;
     light.rotation.y = elapsed*.016;
     earth.rotation.y = elapsed*.082;
@@ -351,11 +364,12 @@ function makeRoom() {
     moon.position.set(1.14*Math.cos(a),.37*Math.sin(a)-.33,1.14*Math.sin(a)).add(earth.position);
     renderer.render(scene,camera);
   }
-  return {camera,draw,bodies};
+  return {camera,draw,bodies,renderer,scene,sizeForFrame, trim:[enamel,trim,highlight,gold]};
 }
 
-function start() {
-  const {camera,draw,bodies} = makeRoom();
+async function start() {
+  const room = makeRoom();
+  const {camera,draw,bodies,sizeForFrame} = room;
   const viewpoints = {
     sun:    {x:0, z:7.96, yaw:0, pitch:.117},
     earth:  {x:-3.28, z:3.92, yaw:-.206, pitch:.129},
@@ -366,10 +380,12 @@ function start() {
   root.dataset.entry = entry;
   const home = viewpoints[entry];
   const player = {...home};
+  const walker = embedded ? createSolarWalk(T,room,entry) : null;
   const preview = {...home, pitch:home.pitch+.047, z:home.z+.21};
   const keys = new Set();
   let phase = root.dataset.rift, amount = embedded ? 0 : 1, ready = false;
   let last = 0, elapsed = 0, drag, moveTouch, trip, leaving;
+  let spatial = false, firstStep = false, changed = true, ticket = 0, prepared = false;
   const controlsFor = [...controls.querySelectorAll("[data-view]")];
   function markView(name) {
     if (root.dataset.view === name) return;
@@ -387,8 +403,9 @@ function start() {
     if (phase !== "play") return;
     markView(name);
     controls.classList.add("used");
-    if (reduced.matches) { trip=null; Object.assign(player,viewpoints[name]); }
-    else trip={ from:{...player}, to:viewpoints[name], progress:0 };
+    const target = spatial ? walker.viewpoint(name) : viewpoints[name];
+    if (reduced.matches) { trip=null; Object.assign(player,target); }
+    else trip={ from:{...player}, to:target, progress:0 };
     canvas.focus({preventScroll:true});
   }
   for (const button of controlsFor) button.addEventListener("click",()=>travel(button.dataset.view));
@@ -400,7 +417,7 @@ function start() {
   }
   function walk(dt) {
     const held = (...list) => list.some(k=>keys.has(k)) ? 1 : 0;
-    const forward = (held("w","arrowup") || (moveTouch!=null ? 1 : 0)) - held("s","arrowdown");
+    const forward = (held("w","arrowup","touchForward") || (moveTouch!=null ? 1 : 0)) - held("s","arrowdown");
     const side = held("d")-held("a"), turn=held("arrowleft")-held("arrowright");
     if (forward || side || turn) useMovement();
     if (trip) {
@@ -410,7 +427,8 @@ function start() {
     }
     player.yaw += turn*dt*1.9;
     if (!forward && !side) return;
-    const pace = (held("shift")?5.8:3.25)*dt/Math.hypot(forward,side);
+    const speed = spatial ? (held("shift")?6.51:3.1) : (held("shift")?5.8:3.25);
+    const pace = speed*dt/Math.hypot(forward,side);
     const c=Math.cos(player.yaw), s=Math.sin(player.yaw);
     player.x += (c*side-s*forward)*pace;
     player.z -= (s*side+c*forward)*pace;
@@ -427,13 +445,19 @@ function start() {
   }
   addEventListener("keydown",e=>{
     if (phase!=="play" || e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.key==="Escape" && !e.repeat) { if (embedded) tell("leave"); else travel(entry); return; }
+    if (e.key==="Escape" && !e.repeat) { if (embedded) link.leave(); else travel(entry); return; }
     const target=controlsFor[Number(e.key)-1];
     if (target && !e.repeat) return travel(target.dataset.view);
     if (e.key.startsWith("Arrow")) e.preventDefault();
     keys.add(e.key.toLowerCase());
   });
-  addEventListener("keyup",e=>keys.delete(e.key.toLowerCase()));
+  addEventListener("keyup",e=>{
+    const key=e.key.toLowerCase();
+    keys.delete(key);
+    if (key==="arrowup") keys.delete("w");
+    if (key==="arrowdown") keys.delete("s");
+  });
+  releaseTouch=()=>keys.delete("touchForward");
   addEventListener("blur",clear);
   const walkButton=document.getElementById("walk");
   walkButton.onpointerdown=e=>{walkButton.setPointerCapture(e.pointerId); moveTouch=e.pointerId;};
@@ -451,8 +475,13 @@ function start() {
     if (drag.moved<4) return;
     useMovement();
     player.yaw-=x*.004;
-    player.pitch=clamp(player.pitch-y*.004,-1.16,1.2);
+    player.pitch=clamp(player.pitch-y*.004,-1.16,spatial ? .36 : 1.2);
   };
+  canvas.addEventListener("wheel",e=>{
+    if (phase!=="play" || !spatial) return;
+    e.preventDefault();
+    walker.zoom(Math.exp(clamp(e.deltaY*.0013,-.6,.6)));
+  },{passive:false});
   canvas.onpointerup=e=>{
     if (!drag || drag.id!==e.pointerId || drag.moved>4) return;
     const ray=new T.Raycaster();
@@ -462,53 +491,90 @@ function start() {
   };
   canvas.onlostpointercapture=()=>{drag=null;};
 
-  if (embedded) addEventListener("message",e=>{
-    if (e.source!==parent) return;
-    if (e.data?.rift==="readHeap" && phase==="preview") {
-      try {
-        const bytes=performance.memory?.usedJSHeapSize;
-        if (bytes>0) tell("heap",{bytes});
-      } catch { /* Optional browser metric. */ }
-      return;
-    }
-    if (e.data?.rift!=="view") return;
-    const mode=e.data.mode;
-    if (!["sleep","preview","enter","play","leave"].includes(mode)) return;
-    if (phase==="play" && mode!=="play") { leaving={...player}; trip=null; clear(); }
+
+  function schedule() {
+    if (prepared && !ticket && phase!=="sleep" && !document.hidden) ticket=requestAnimationFrame(frame);
+  }
+  receive=({mode, amount:progress, space, movement})=>{
     const previous = phase;
+    if (previous==="play" && mode!=="play") {
+      leaving={...player};
+      trip=null;
+      clear();
+    }
     phase=root.dataset.rift=mode;
-    amount=mode==="play" ? 1 : clamp(Number.isFinite(e.data.amount)?e.data.amount:0,0,1);
+    if (mode==="sleep") { last=0; return; }
     if (mode==="preview" && previous!=="preview") {
       Object.assign(player,home);
+      controls.classList.remove("used");
       markView(entry);
     }
-    if (mode==="play") { canvas.focus({preventScroll:true}); last=0; }
-  });
+    amount=mode==="play" ? 1 : progress;
+    spatial=!!space;
+    if (spatial) walker.track(space,mode,player);
+    else walker.reset();
+    if (mode==="play") {
+      clear();
+      firstStep=spatial;
+      if (spatial) {
+        for (const [action,key] of Object.entries({forward:"w",back:"s",left:"a",right:"d",run:"shift",touchForward:"touchForward"})) {
+          if (movement?.[action]===true) keys.add(key);
+        }
+      }
+      canvas.focus({preventScroll:true});
+      last=0;
+    }
+    changed=true;
+    schedule();
+  };
   function frame(now) {
-    if (document.hidden || phase==="sleep") { last=0; requestAnimationFrame(frame); return; }
-    if (phase==="preview" && ready && now-last < 1000/24) { requestAnimationFrame(frame); return; }
-    const dt=last ? Math.min(.08,(now-last)*.001) : 0;
+    ticket=0;
+    if (document.hidden || phase==="sleep") { last=0; return; }
+    // A moving eye needs a new image every frame. Only throttle the planets
+    // when the doorway itself is still.
+    if (phase==="preview" && !changed && ready && now-last < 1000/24) { schedule(); return; }
+    if (!sizeForFrame(spatial && (phase!=="play" || firstStep))) { last=0; return; }
+    changed=false;
+    const dt=last ? clamp((now-last)*.001,0,.05) : 0;
     last=now;
     if (!reduced.matches) elapsed+=dt;
-    if (phase==="play") walk(dt);
-    const from=phase==="leave" && leaving ? leaving : player;
-    const pose=phase==="play"?player:blend(preview,from,amount);
-    camera.position.set(pose.x,1.79,pose.z);
-    camera.rotation.set(pose.pitch,pose.yaw,0,"YXZ");
-    const portrait = clamp((1.12-camera.aspect)*1.4,0,1);
-    camera.fov=mix(48,59,amount)+portrait*16;
-    camera.updateProjectionMatrix();
+    if (phase==="play" && !firstStep) {
+      walk(dt);
+      if (spatial) walker.follow(player,dt);
+    }
+    firstStep=false;
+    if (!spatial) {
+      // A standalone visit or a host without the camera protocol retains
+      // the original first-person controls and the four exhibit views.
+      const from=phase==="leave" && leaving ? leaving : player;
+      const pose=phase==="play" ? player : blend(preview,from,amount);
+      camera.position.set(pose.x,1.79,pose.z);
+      camera.rotation.set(pose.pitch,pose.yaw,0,"YXZ");
+      const portrait = clamp((1.12-camera.aspect)*1.4,0,1);
+      camera.fov=mix(48,59,amount)+portrait*16;
+      camera.updateProjectionMatrix();
+    }
     draw(elapsed);
     if (!ready) {
       ready=true; root.dataset.ready="true";
-      requestAnimationFrame(()=>tell("ready"));
+      requestAnimationFrame(link.ready);
     }
-    requestAnimationFrame(frame);
+    if (phase!=="preview" || !reduced.matches) schedule();
   }
-  requestAnimationFrame(frame);
+  new ResizeObserver(()=>{changed=true; schedule();}).observe(canvas);
+  addEventListener("resize",()=>{changed=true; schedule();});
+  document.addEventListener("visibilitychange",()=>{
+    last=0;
+    if (document.hidden) clear();
+    else {changed=true; schedule();}
+  });
+  if (walker) await walker.prepare();
+  prepared=true;
+  if (window.__riftTest) window.__solar={ ...room,walker,player,get spatial(){return spatial;} };
+  schedule();
 }
 
-try { start(); } catch (error) { fail(error); }
+start().catch(fail);
 </script>
 </body>
 </html>
