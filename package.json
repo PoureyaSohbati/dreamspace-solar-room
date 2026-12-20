@@ -1,0 +1,17 @@
+{
+  "name": "dreamspace-solar-room",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A walkable solar observatory with two entrances for Dreamspace.",
+  "type": "module",
+  "scripts": {
+    "start": "python3 -m http.server 8643 --bind 127.0.0.1",
+    "standalone": "node tools/pack.mjs",
+    "test": "npm run standalone && node tests/room.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.7",
+    "playwright": "1.58.2",
+    "three": "0.180.0"
+  }
+}

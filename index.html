@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Solar room</title>
+<style>
+  * { box-sizing:border-box; }
+  html, body { width:100%; height:100%; }
+  body { margin:0; overflow:hidden; background:#030714; color:#f4e5cb; font:14px system-ui,sans-serif; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; outline:none; touch-action:none; cursor:grab; }
+  canvas:active { cursor:grabbing; }
+  #controls { position:fixed; bottom:max(22px,env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%); display:grid; justify-items:center; gap:12px; }
+  html:not([data-rift=play]) #controls { display:none; }
+  #guide { font-size:12px; color:#ffedd8; letter-spacing:.015em; text-shadow:0 2px 6px #000; white-space:nowrap; transition:opacity .3s; }
+  #controls.used #guide { opacity:0; }
+  nav { display:flex; gap:3px; padding:4px; background:#0a101fdb; border:1px solid #efc0794a; border-radius:24px; backdrop-filter:blur(9px); }
+  button { color:inherit; background:none; border:none; font:500 13px system-ui,sans-serif; border-radius:20px; display:flex; align-items:center; gap:8px; padding:10px 16px; cursor:pointer; touch-action:manipulation; }
+  button[aria-pressed=true],button:hover { background:#ffe4ad1e; color:#fff9e7; }
+  button:focus-visible { outline:2px solid #ffc471; }
+  i { width:10px; height:10px; border-radius:50%; background:var(--shade); box-shadow:0 0 9px color-mix(in srgb,var(--shade) 46%,transparent); }
+  #walk { display:none; touch-action:none; padding:11px 26px; background:#142234eb; border:1px solid #ffffff39; user-select:none; -webkit-user-select:none; }
+  #walk:active { background:#80522e; }
+  #error { position:fixed; inset:44% 12% auto; text-align:center; }
+  @media(pointer:coarse) {
+    #walk { display:block; } #guide { display:none; }
+    button { min-height:42px; padding:9px 14px; }
+  }
+  @media(max-width:450px) { button { padding:8px 10px; gap:6px; font-size:12px; } i { width:8px; height:8px; } }
+  @media(max-height:460px) { #controls { bottom:8px; display:flex; gap:6px; } #guide { display:none; } #walk { padding:8px 15px; } }
+  @media(prefers-reduced-motion:reduce) { #guide { transition:none; } }
+</style>
+<script type="importmap">
+{ "imports": { "three":"https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<canvas id="solar" tabindex="0" aria-label="Walk through the solar room. Drag to look and use WASD to move."></canvas>
+<div id="controls">
+  <div id="guide">WASD to walk　·　Drag to look　·　1–4 for views</div>
+  <button id="walk" type="button">Walk</button>
+  <nav aria-label="Views">
+    <button data-view="sun"><i style="--shade:#ffaf38"></i>Sun</button>
+    <button data-view="earth"><i style="--shade:#5dcff1"></i>Earth</button>
+    <button data-view="saturn"><i style="--shade:#f2d9a4"></i>Saturn</button>
+    <button data-view="mars"><i style="--shade:#eb7e51"></i>Mars</button>
+  </nav>
+</div>
+<div id="error" role="alert"></div>
+<script type="module">
+import * as T from "three";
+
+// This page also runs on its own. In a door, the hub owns the camera until play.
+const root = document.documentElement;
+const embedded = parent !== window && window.name === "dreamspace-portal";
+const tell = (rift, data = {}) => { if (embedded) parent.postMessage({ rift, ...data }, "*"); };
+const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+const canvas = document.getElementById("solar");
+const controls = document.getElementById("controls");
+const pi = Math.PI, tau = 2 * pi;
+const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+const mix = (a, b, t) => a + (b - a) * t;
+let seed = 791;
+function random() { seed = (1664525 * seed + 1013904223) >>> 0; return seed / 4294967296; }
+function fail(error) {
+  document.getElementById("error").textContent = "The solar room needs WebGL 2.";
+  tell("error", { message: error.message });
+}
+root.dataset.rift = embedded ? "preview" : "play";
+tell("loading");
+
+function makeRoom() {
+  const renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: "low-power" });
+  const scene = new T.Scene();
+  scene.background = new T.Color(0x050919);
+  const camera = new T.PerspectiveCamera(58, 1, .035, 60);
+  function resize() {
+    const w = Math.max(innerWidth, 1), h = Math.max(innerHeight, 1);
+    // One small drawing buffer for both sides of the rift. Never resize on entry.
+    const scale = Math.min(devicePixelRatio, 1280 / Math.max(w,h), Math.sqrt(900000 / (w*h)));
+    renderer.setSize(Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)), false);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  }
+  resize();
+  addEventListener("resize", resize);
+  const time = { value:0 };
+  const star = new T.Vector3(0, 3.36, 0);
+  const bodies = [];
+  function mesh(geometry, material, parent = scene) {
+    const m = new T.Mesh(geometry, material);
+    parent.add(m);
+    return m;
+  }
+  const solid = color => new T.MeshBasicMaterial({color});
+  const gold = solid(0xb27c43), dark = solid(0x141d2f), highlight = solid(0xffcf85);
+  function band(radius, thickness, y, mat, group = scene) {
+    const b = mesh(new T.RingGeometry(radius - thickness, radius, 128), mat, group);
+    b.rotation.x = -pi/2; b.position.y = y;
+    return b;
+  }
+  function drum(radius, h, y, mat, group = scene) {
+    const m = mesh(new T.CylinderGeometry(radius, radius, h, 72), mat, group);
+    m.position.y = y;
+    return m;
+  }
+
+  // A tiny repeatable noise texture supplies all the marble, clouds and fire.
+  const bytes = new Uint8Array(256 * 256 * 4);
+  for (let i = 0; i < bytes.length; i += 4) bytes[i] = random() * 256;
+  for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
+    bytes[(y*256+x)*4+1] = bytes[(((y+17)&255)*256 + ((x+37)&255))*4];
+  }
+  const noise = new T.DataTexture(bytes, 256, 256);
+  noise.wrapS = noise.wrapT = T.RepeatWrapping;
+  noise.minFilter = noise.magFilter = T.LinearFilter;
+  noise.needsUpdate = true;
+  const common = `
+    varying vec3 v, pos;
+    uniform sampler2D field;
+    uniform vec3 sun;
+    uniform float t;
+    float noise3(vec3 p) {
+      vec3 b = floor(p), f = fract(p);
+      f = f*f*(3.-2.*f);
+      vec2 uv = b.xy + vec2(37.,17.)*b.z + f.xy;
+      vec2 n = texture2D(field,(uv+.5)/256.).rg;
+      return mix(n.x,n.y,f.z);
+    }
+    float cloud(vec3 p) {
+      return .53*noise3(p)+.26*noise3(2.07*p)+.13*noise3(4.3*p)+.06*noise3(8.9*p)+.02*noise3(17.5*p);
+    }
+  `;
+  function paint(fragment, uniforms = {}) {
+    return new T.ShaderMaterial({
+      uniforms: {field:{value:noise}, sun:{value:star}, t:time, ...uniforms},
+      vertexShader: `varying vec3 v, pos;
+        void main() {
+          v = position;
+          pos = (modelMatrix * vec4(position,1.)).xyz;
+          gl_Position = projectionMatrix * viewMatrix * vec4(pos,1.);
+        }`,
+      fragmentShader: common + fragment,
+    });
+  }
+
+  const sky = mesh(new T.SphereGeometry(25, 48, 32), paint(`
+    void main() {
+      vec3 d = normalize(v);
+      float lane = exp(-3.2*abs(d.y - d.x*.27 - .32));
+      float mist = cloud(d*4.6) + .22*cloud(d*15.);
+      vec3 blue = mix(vec3(.03,.06,.13),vec3(.05,.31,.48),smoothstep(.25,.76,mist));
+      vec3 c = vec3(.006,.014,.047)+blue*(.28+1.05*lane)*mist;
+      c += vec3(.30,.145,.058)*exp(-5.*abs(d.y+.08));
+      c += vec3(.18,.12,.17)*smoothstep(.66,.84,mist)*lane;
+      gl_FragColor=vec4(c,1.);
+    }
+  `));
+  sky.material.side = T.BackSide;
+  const stardust = new T.BufferGeometry(), points = [], colors = [];
+  for (let i = 0; i < 3500; i++) {
+    const a = tau * random(), y = random()*1.38 - .38, r = Math.sqrt(1-y*y);
+    points.push(20*r*Math.sin(a), 20*y, 20*r*Math.cos(a));
+    const light = .16 + .84 * Math.pow(random(),3);
+    colors.push(light*.94,light*.94,light);
+  }
+  stardust.setAttribute("position",new T.Float32BufferAttribute(points,3));
+  stardust.setAttribute("color",new T.Float32BufferAttribute(colors,3));
+  scene.add(new T.Points(stardust,new T.PointsMaterial({size:1.35,sizeAttenuation:false,vertexColors:true,transparent:true,opacity:.82})));
+
+  // The floor and brass meridians give the walk a clear horizon and scale.
+  const floor = mesh(new T.CircleGeometry(10.3, 128), paint(`
+    void main() {
+      vec2 p = pos.xz;
+      float r = length(p), a = atan(p.y,p.x);
+      float grit = noise3(vec3(p*1.7,1.))*.7 + noise3(vec3(p*18.,3.))*.3;
+      vec3 col = mix(vec3(.018,.028,.060),vec3(.10,.15,.21),grit);
+      vec3 ray = normalize(reflect(pos - cameraPosition, vec3(0.,1.,0.)));
+      float h = max(dot(ray,normalize(sun-pos)),0.);
+      float glint = pow(h,11.) * (.52+grit*.78) + .16 * pow(h,3.);
+      col += vec3(.8,.30,.064)*glint;
+      float lines = 1.-smoothstep(.002,.002+fwidth(r),abs(fract(r*.65)-.5));
+      float joints = smoothstep(.9997,1.,cos(24.*a));
+      col *= 1.-.47*max(lines,joints);
+      float mark = step(.90,cos(120.*a))*(1.-smoothstep(.0,.11,abs(r-5.88)));
+      col += vec3(.72,.5,.22)*mark;
+      gl_FragColor = vec4(col,1.);
+    }
+  `));
+  floor.rotation.x = -pi/2;
+  for (const r of [1.85,1.93,3.8,5.69,5.75,6.02,8.4,8.47,9.61]) band(r,.018,.008,gold);
+  const trim = new T.MeshStandardMaterial({color:0x86603c, metalness:.35, roughness:.35});
+  const enamel = new T.MeshStandardMaterial({color:0x172438,metalness:.42,roughness:.32});
+  scene.add(new T.HemisphereLight(0xc2dfff,0x85523a,1.3));
+  const lamp = new T.PointLight(0xffc167,80,24,1.7); lamp.position.copy(star); scene.add(lamp);
+  const wall = mesh(new T.CylinderGeometry(10,10,.84,96,1,true),enamel);
+  wall.material.side = T.DoubleSide; wall.position.y = .42;
+  for (const y of [.1,.76,.84,6.6,6.72]) {
+    const rail = mesh(new T.TorusGeometry(9.97,.028,6,128), y===.76 ? highlight : trim);
+    rail.position.y = y; rail.rotation.x = pi/2;
+  }
+  const rib = new T.BoxGeometry(.145,6.8,.2);
+  const fillet = new T.BoxGeometry(.022,6.66,.022);
+  for (let i = 0; i < 16; i++) {
+    const a = (i+.5)*tau/16;
+    const post = mesh(rib, enamel);
+    post.position.set(Math.sin(a)*9.91,3.4,Math.cos(a)*9.91);
+    post.rotation.y = a;
+    const seam = mesh(fillet,gold,post);
+    seam.position.z = -.105;
+  }
+  for (let i=0;i<8;i++) {
+    const arch = mesh(new T.TorusGeometry(9.89,.045,6,80,pi),trim);
+    arch.position.y=6.7;
+    arch.rotation.y = (i+.5)*pi/8+pi/2;
+  }
+  drum(1.7,.17,.08,enamel); drum(1.61,.045,.185,trim); drum(1.5,.13,.27,dark);
+  drum(1.51,.025,.345,highlight); drum(1.42,.076,.395,enamel);
+  for (const r of [.28,.46,.91,1.35]) band(r,.023,.44,highlight);
+  drum(.44,.2,.54,trim);
+  drum(.265,.77,1.0,enamel); drum(.28,.055,1.31,highlight);
+  drum(.39,.06,1.4,trim);
+  const border = mesh(new T.TorusGeometry(2.25,.021,7,160),gold);
+  border.position.copy(star); border.rotation.y = -.26;
+  const dial = mesh(new T.TorusGeometry(2.35,.013,7,160),highlight);
+  dial.position.copy(star); dial.rotation.set(.77,.26,.45);
+
+  function planet(name, center, radius, material, tilt = 0) {
+    const orb = mesh(new T.SphereGeometry(radius, 56, 36), material);
+    orb.position.copy(center); orb.rotation.z = tilt;
+    orb.name = name;
+    bodies.push(orb);
+    return orb;
+  }
+  const light = planet("sun", star, 1.75, paint(`
+    void main() {
+      vec3 d=normalize(v);
+      float rim = 1.-max(dot(normalize(pos-sun), normalize(cameraPosition-pos)),0.);
+      vec3 w = d*5.8 + vec3(.03*t,.0,.0);
+      float flow = cloud(w+noise3(w*2.+.11*t));
+      float hot = cloud(w*2.3+flow*2.7+vec3(.0,-.065*t,.0));
+      float cell=abs(2.*noise3(83.*d+4.*hot)-1.);
+      float lace=1.-smoothstep(.0,.1,abs(hot-.49));
+      float gas=.57*flow+.44*hot+.084*cell+.055*lace;
+      vec3 c=mix(vec3(.63,.052,.009),vec3(1.,.34,.006),smoothstep(.25,.55,gas));
+      c=mix(c,vec3(1.,.81,.17),smoothstep(.49,.78,gas));
+      c+=vec3(.22,.41,.31)*smoothstep(.58,.78,gas)*lace;
+      c+=vec3(.86,.71,.35)*pow(rim,2.5);
+      gl_FragColor=vec4(c,1.);
+    }
+  `));
+  const glowCanvas = document.createElement("canvas");
+  glowCanvas.width = glowCanvas.height = 256;
+  const ctx = glowCanvas.getContext("2d");
+  const falloff = ctx.createRadialGradient(128,128,0,128,128,128);
+  for (const [r,a] of [[0,.13],[.32,.18],[.36,.6],[.38,.35],[.45,.15],[.60,.053],[1,0]]) {
+    falloff.addColorStop(r,"rgba(255,156,48,"+a+")");
+  }
+  ctx.fillStyle=falloff; ctx.fillRect(0,0,256,256);
+  const corona = new T.Sprite(new T.SpriteMaterial({map:new T.CanvasTexture(glowCanvas),transparent:true,
+    depthWrite:false,blending:T.AdditiveBlending}));
+  corona.position.copy(star); corona.scale.setScalar(9.72); scene.add(corona);
+  for (let i=0; i<9; i++) {
+    const a = i*2.39+.2, h = random()*.36+.23;
+    const point = (ang,r,z) => new T.Vector3(Math.sin(ang)*r,Math.cos(ang)*r,z);
+    const path = new T.CubicBezierCurve3(point(a-.09,1.69,0),point(a-.19,1.74+h,.05),point(a+.19,1.74+h,-.09),point(a+.09,1.69,0));
+    const flare = mesh(new T.TubeGeometry(path,24,.009,4,false),highlight);
+    flare.position.copy(star);
+  }
+
+  function rock(kind, center, radius, tilt) {
+    const material = paint(`
+      uniform vec3 center;
+      uniform int kind;
+      void main() {
+        vec3 n = normalize(pos-center);
+        vec3 local = normalize(v);
+        vec3 l = normalize(sun-pos), eye = normalize(cameraPosition-pos);
+        float lit = dot(n,l), e = max(dot(n,eye),0.);
+        float terrain = cloud(local * 4.2 + .7*noise3(local * 8.));
+        float detail = cloud(local * 26.);
+        vec3 c, air;
+        if (kind==0) {
+          float land = smoothstep(.50,.543,terrain+.057*detail);
+          float clouds = smoothstep(.48,.67,cloud(local*vec3(5.,9.,5.)+.2*t*vec3(.11,0.,0.)));
+          vec3 ocean = mix(vec3(.005,.086,.26),vec3(.025,.58,.77),smoothstep(.28,.50,terrain));
+          vec3 ground = mix(vec3(.10,.33,.20),vec3(.82,.63,.32),smoothstep(.3,.74,detail));
+          c = mix(ocean,ground,land);
+          c = mix(c,vec3(.92,.98,1.),clouds*.88);
+          float night = 1.-smoothstep(-.18,.24,lit);
+          float city = smoothstep(.77,.94,noise3(local*146.))*land*night;
+          c = c*(.32+.85*max(0.,lit)) + city*vec3(.85,.46,.18);
+          air=vec3(.24,.72,1.22);
+        } else if (kind==1) {
+          float band = local.y + .039*(terrain-.5) + .01*(detail-.5);
+          float haze = noise3(vec3(2.,band*21.,1.));
+          float stripe=sin(band*111.)*.05+sin(band*216.)*.045;
+          c = mix(vec3(.65,.27,.122),vec3(1.,.93,.72),.37+.47*haze+stripe+.16*sin(band*17.));
+          c *= .40 + .68*smoothstep(-.32,.94,lit);
+          air=vec3(.99,.68,.35);
+        } else {
+          c = mix(vec3(.41,.093,.055),vec3(1.,.53,.24),terrain*.95+detail*.29);
+          c += .16*smoothstep(.77,.94,abs(local.y)+.05*detail);
+          c *= .35+.8*max(lit,0.);
+          air = vec3(1.,.40,.18);
+        }
+        c += air*pow(1.-e,2.8)*(.39+.64*max(0.,lit));
+        c += vec3(.69,.43,.18)*pow(max(dot(eye,reflect(-l,n)),0.),23.);
+        gl_FragColor=vec4(c,1.);
+      }
+    `,{kind:{value:kind},center:{value:center}});
+    return planet(["earth","saturn","mars"][kind],center,radius,material,tilt);
+  }
+  const earth = rock(0,new T.Vector3(-2.65,2.14,1.04),.81,-.32);
+  const saturn = rock(1,new T.Vector3(3.14,3.24,-.91),1.03,.31);
+  const mars = rock(2,new T.Vector3(-5.84,3.94,-2.15),.58,-.08);
+  const moon = mesh(new T.SphereGeometry(.163,20,16),new T.MeshStandardMaterial({color:0xc3cad2,roughness:.95}));
+  const rings = mesh(new T.RingGeometry(1.19,1.95,144), paint(`
+    uniform vec3 center;
+    void main() {
+      float r = length(v.xy);
+      float density = .64+.09*sin(r*112.)+.08*cos(r*171.)+.1*cos(r*44.)+.09*sin(r*61.);
+      float gap=smoothstep(.014,.03,abs(r-1.68)) * smoothstep(.005,.016,abs(r-1.83));
+      float shade=smoothstep(.09,.53,length(cross(normalize(sun-center),pos-center))-.58);
+      vec3 c=mix(vec3(.51,.32,.21),vec3(1.,.89,.69),density)*(.58+.46*shade);
+      gl_FragColor=vec4(c, (.8+.14*sin(15.*r))*gap);
+    }
+  `,{center:{value:saturn.position}}));
+  rings.material.transparent=true; rings.material.side=T.DoubleSide; rings.material.depthWrite=false;
+  rings.rotation.set(-.91,0,.31,"ZYX"); rings.position.copy(saturn.position);
+  for (const body of [earth,saturn,mars]) {
+    const base = new T.Group();
+    base.position.set(body.position.x,0,body.position.z);
+    scene.add(base);
+    drum(.43,.09,.045,enamel,base);
+    drum(.435,.026,.099,highlight,base);
+    drum(.32,.09,.16,trim,base);
+    const height = body.position.y-body.geometry.parameters.radius-.22;
+    drum(.036,height,.2+height/2,trim,base);
+    drum(.129,.035,height+.17,highlight,base);
+    band(.63,.016,.009,gold,base);
+  }
+
+  function draw(elapsed) {
+    time.value = elapsed;
+    light.rotation.y = elapsed*.016;
+    earth.rotation.y = elapsed*.082;
+    saturn.rotation.y = elapsed*.047;
+    mars.rotation.y = -elapsed*.042;
+    const a=elapsed*.22-.45;
+    moon.position.set(1.14*Math.cos(a),.37*Math.sin(a)-.33,1.14*Math.sin(a)).add(earth.position);
+    renderer.render(scene,camera);
+  }
+  return {camera,draw,bodies};
+}
+
+function start() {
+  const {camera,draw,bodies} = makeRoom();
+  const viewpoints = {
+    sun:    {x:0, z:7.96, yaw:0, pitch:.117},
+    earth:  {x:-3.28, z:3.92, yaw:-.206, pitch:.129},
+    saturn: {x:3.95, z:3.53, yaw:.19, pitch:.284},
+    mars:   {x:-4.54, z:.38, yaw:.475, pitch:.642},
+  };
+  const entry = location.hash === "#rings" ? "saturn" : "sun";
+  root.dataset.entry = entry;
+  const home = viewpoints[entry];
+  const player = {...home};
+  const preview = {...home, pitch:home.pitch+.047, z:home.z+.21};
+  const keys = new Set();
+  let phase = root.dataset.rift, amount = embedded ? 0 : 1, ready = false;
+  let last = 0, elapsed = 0, drag, moveTouch, trip, leaving;
+  const controlsFor = [...controls.querySelectorAll("[data-view]")];
+  function markView(name) {
+    if (root.dataset.view === name) return;
+    root.dataset.view = name;
+    for (const b of controlsFor) b.setAttribute("aria-pressed",String(b.dataset.view === name));
+  }
+  markView(entry);
+  function blend(from,to,f) {
+    const angle = to.yaw - from.yaw;
+    return {x:mix(from.x,to.x,f),z:mix(from.z,to.z,f),
+      yaw:from.yaw + Math.atan2(Math.sin(angle),Math.cos(angle))*f,
+      pitch:mix(from.pitch,to.pitch,f)};
+  }
+  function travel(name) {
+    if (phase !== "play") return;
+    markView(name);
+    controls.classList.add("used");
+    if (reduced.matches) { trip=null; Object.assign(player,viewpoints[name]); }
+    else trip={ from:{...player}, to:viewpoints[name], progress:0 };
+    canvas.focus({preventScroll:true});
+  }
+  for (const button of controlsFor) button.addEventListener("click",()=>travel(button.dataset.view));
+  const clear = () => { keys.clear(); drag = moveTouch = null; };
+  function useMovement() {
+    trip=null;
+    markView("free");
+    controls.classList.add("used");
+  }
+  function walk(dt) {
+    const held = (...list) => list.some(k=>keys.has(k)) ? 1 : 0;
+    const forward = (held("w","arrowup") || (moveTouch!=null ? 1 : 0)) - held("s","arrowdown");
+    const side = held("d")-held("a"), turn=held("arrowleft")-held("arrowright");
+    if (forward || side || turn) useMovement();
+    if (trip) {
+      const u = trip.progress = Math.min(1,trip.progress+dt/.84);
+      Object.assign(player,blend(trip.from,trip.to,u*u*(3-2*u)));
+      if (u>=1) trip=null;
+    }
+    player.yaw += turn*dt*1.9;
+    if (!forward && !side) return;
+    const pace = (held("shift")?5.8:3.25)*dt/Math.hypot(forward,side);
+    const c=Math.cos(player.yaw), s=Math.sin(player.yaw);
+    player.x += (c*side-s*forward)*pace;
+    player.z -= (s*side+c*forward)*pace;
+    for (const b of bodies) {
+      const x=player.x-b.position.x,z=player.z-b.position.z,d=Math.hypot(x,z);
+      const clearance=b.geometry.parameters.radius+.34;
+      if(d>0 && d<clearance) {
+        player.x=b.position.x+x/d*clearance;
+        player.z=b.position.z+z/d*clearance;
+      }
+    }
+    const limit = Math.max(1, Math.hypot(player.x,player.z)/9.36);
+    player.x/=limit; player.z/=limit;
+  }
+  addEventListener("keydown",e=>{
+    if (phase!=="play" || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key==="Escape" && !e.repeat) { if (embedded) tell("leave"); else travel(entry); return; }
+    const target=controlsFor[Number(e.key)-1];
+    if (target && !e.repeat) return travel(target.dataset.view);
+    if (e.key.startsWith("Arrow")) e.preventDefault();
+    keys.add(e.key.toLowerCase());
+  });
+  addEventListener("keyup",e=>keys.delete(e.key.toLowerCase()));
+  addEventListener("blur",clear);
+  const walkButton=document.getElementById("walk");
+  walkButton.onpointerdown=e=>{walkButton.setPointerCapture(e.pointerId); moveTouch=e.pointerId;};
+  walkButton.onlostpointercapture=()=>{moveTouch=null;};
+  canvas.onpointerdown=e=>{
+    if (phase!=="play") return;
+    canvas.setPointerCapture(e.pointerId);
+    drag={id:e.pointerId,x:e.clientX,y:e.clientY,moved:0};
+  };
+  canvas.onpointermove=e=>{
+    if (!drag || e.pointerId!==drag.id) return;
+    const x=e.clientX-drag.x,y=e.clientY-drag.y;
+    drag.moved+=Math.hypot(x,y);
+    drag.x=e.clientX; drag.y=e.clientY;
+    if (drag.moved<4) return;
+    useMovement();
+    player.yaw-=x*.004;
+    player.pitch=clamp(player.pitch-y*.004,-1.16,1.2);
+  };
+  canvas.onpointerup=e=>{
+    if (!drag || drag.id!==e.pointerId || drag.moved>4) return;
+    const ray=new T.Raycaster();
+    ray.setFromCamera({x:e.clientX/innerWidth*2-1,y:1-e.clientY/innerHeight*2},camera);
+    const hit=ray.intersectObjects(bodies,false)[0];
+    if (hit) travel(hit.object.name);
+  };
+  canvas.onlostpointercapture=()=>{drag=null;};
+
+  if (embedded) addEventListener("message",e=>{
+    if (e.source!==parent) return;
+    if (e.data?.rift==="readHeap" && phase==="preview") {
+      try {
+        const bytes=performance.memory?.usedJSHeapSize;
+        if (bytes>0) tell("heap",{bytes});
+      } catch { /* Optional browser metric. */ }
+      return;
+    }
+    if (e.data?.rift!=="view") return;
+    const mode=e.data.mode;
+    if (!["sleep","preview","enter","play","leave"].includes(mode)) return;
+    if (phase==="play" && mode!=="play") { leaving={...player}; trip=null; clear(); }
+    const previous = phase;
+    phase=root.dataset.rift=mode;
+    amount=mode==="play" ? 1 : clamp(Number.isFinite(e.data.amount)?e.data.amount:0,0,1);
+    if (mode==="preview" && previous!=="preview") {
+      Object.assign(player,home);
+      markView(entry);
+    }
+    if (mode==="play") { canvas.focus({preventScroll:true}); last=0; }
+  });
+  function frame(now) {
+    if (document.hidden || phase==="sleep") { last=0; requestAnimationFrame(frame); return; }
+    if (phase==="preview" && ready && now-last < 1000/24) { requestAnimationFrame(frame); return; }
+    const dt=last ? Math.min(.08,(now-last)*.001) : 0;
+    last=now;
+    if (!reduced.matches) elapsed+=dt;
+    if (phase==="play") walk(dt);
+    const from=phase==="leave" && leaving ? leaving : player;
+    const pose=phase==="play"?player:blend(preview,from,amount);
+    camera.position.set(pose.x,1.79,pose.z);
+    camera.rotation.set(pose.pitch,pose.yaw,0,"YXZ");
+    const portrait = clamp((1.12-camera.aspect)*1.4,0,1);
+    camera.fov=mix(48,59,amount)+portrait*16;
+    camera.updateProjectionMatrix();
+    draw(elapsed);
+    if (!ready) {
+      ready=true; root.dataset.ready="true";
+      requestAnimationFrame(()=>tell("ready"));
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+try { start(); } catch (error) { fail(error); }
+</script>
+</body>
+</html>
