@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { chromium } from "playwright";
+import { PerspectiveCamera } from "three";
 
 const file = new URL("../dist/Solar-room.html", import.meta.url);
 const manifest = JSON.parse(await readFile(new URL("../rift.json", import.meta.url), "utf8"));
@@ -29,19 +30,20 @@ try {
   assert.equal(await page.evaluate(() => document.querySelector("canvas").getContext("webgl2").getError()), 0);
 
   await page.goto("about:blank");
+  await page.addInitScript(() => { if (self !== top) window.__riftTest = true; });
   await page.evaluate(html => {
     const frame = document.createElement("iframe");
     frame.name = "dreamspace-portal";
     frame.setAttribute("sandbox", "allow-scripts");
     window.events = [];
     addEventListener("message", e => {
-      if (e.source === frame.contentWindow) events.push(e.data.rift);
+      if (e.source === frame.contentWindow) events.push(e.data);
     });
     frame.srcdoc = html;
     document.body.append(frame);
   }, await readFile(file, "utf8"));
-  await page.waitForFunction(() => events.includes("ready"));
-  assert.deepEqual(await page.evaluate(() => events), ["loading", "ready"]);
+  await page.waitForFunction(() => events.some(e => e.rift === "ready"));
+  assert.deepEqual(await page.evaluate(() => events.map(e => [e.rift, e.spatial])), [["loading", 1], ["ready", 1]]);
   const [frame] = page.mainFrame().childFrames();
   assert.ok(frame);
   await frame.waitForSelector('html[data-rift="preview"][data-entry="sun"]');
@@ -55,11 +57,84 @@ try {
     assert.deepEqual(await size(), initial);
     if (mode === "play") {
       await page.keyboard.press("Escape");
-      await page.waitForFunction(() => events.includes("leave"));
+      await page.waitForFunction(() => events.some(e => e.rift === "leave"));
     }
   }
+  // Exercise the actual standalone room in a script-only frame. It must
+  // render the same poses without a host's artwork or same-origin privileges.
+  const send = message => page.evaluate(m => document.querySelector("iframe").contentWindow.postMessage(m, "*"), message);
+  const eye = new PerspectiveCamera(55, initial[0] / initial[1], .05, 400);
+  const pose = (x, z, turn = 0) => {
+    eye.position.set(x, 1.88, z);
+    eye.rotation.set(-.06, turn, 0, "YXZ");
+    eye.updateMatrixWorld();
+    return { v: 1, camera: eye.matrixWorld.toArray(), projection: eye.projectionMatrix.toArray() };
+  };
+  const view = async (mode, space, movement) => {
+    await send({ rift: "view", mode, space, movement });
+    await frame.waitForFunction(({mode, space}) => {
+      const { camera, spatial, walker } = __solar;
+      if (!spatial || document.documentElement.dataset.rift !== mode) return false;
+      const actual = walker.entrance.clone().invert().multiply(camera.matrixWorld).elements;
+      const matches = (a,b) => a.every((x,i) => Math.abs(x-b[i]) < 1e-6);
+      return matches(actual, space.camera) && matches(camera.projectionMatrix.elements, space.projection);
+    }, {mode, space}, {timeout: 3000});
+  };
+  await view("preview", pose(-1.25, 4));
+  await view("preview", pose(1.18, 3.1, .22));
+  assert.deepEqual(await frame.evaluate(() => [__solar.walker.custom, __solar.walker.stage.visible]), [false, false]);
+  const player = { x: -.65, z: -3.04, yaw: Math.PI, speed: 3.1, cycle: .42, time: 2.45 };
+  const end = { ...pose(.24, .33), player };
+  await send({rift:"view", mode:"enter", space:{...end, camera:[0,1,2]}});
+  assert.equal(await frame.evaluate(() => document.documentElement.dataset.rift), "preview");
+  await view("enter", end);
+  assert.deepEqual(await frame.evaluate(() => {
+    const {walker, player} = __solar;
+    const feet = walker.hero.root.position;
+    const p = feet.clone().applyMatrix4(walker.entrance.clone().invert());
+    return [walker.stage.visible, player.x === feet.x && player.z === feet.z, p.x, +p.z.toFixed(3),
+      walker.hero.root.rotation.y, walker.hero.motion.cycle, walker.hero.motion.time];
+  }), [true, true, player.x, player.z, player.yaw, player.cycle, player.time]);
+  await view("play", end);
+  await frame.waitForTimeout(130);
+  const stationary = await frame.evaluate(() => {
+    const {camera,walker} = __solar;
+    return walker.entrance.clone().invert().multiply(camera.matrixWorld).elements;
+  });
+  assert.ok(stationary.every((n,i) => Math.abs(n-end.camera[i]) < 1e-6), "No camera snap after taking control");
+  await view("leave", {...end, rejoin:1});
+  await view("preview", pose(.2, 4));
+  await view("enter", end);
+  await send({rift:"view", mode:"play", space:end, movement:{touchForward:true}});
+  const depth = () => frame.evaluate(() => __solar.player.z);
+  const initialZ = await frame.evaluate(() => __solar.walker.entrance.elements[14]) + player.z;
+  await frame.waitForFunction(z => __solar.player.z < z-.2, initialZ, { timeout: 3000 });
+  await send({rift:"release", action:"touchForward"});
+  await frame.waitForTimeout(90);
+  const stopped = await depth();
+  await frame.waitForTimeout(150);
+  assert.equal(await depth(), stopped);
+  // Place the eye behind Earth, then put the exhibit behind the traveller.
+  await frame.evaluate(() => { Object.assign(__solar.player, {x:-3.1,z:-.5,yaw:0,pitch:0}); });
+  await frame.waitForFunction(() => __solar.bodies.find(b => b.name==="earth").material.uniforms.fade.value < .2,
+    undefined, {timeout:3000});
+  await frame.evaluate(() => { __solar.player.z=4; });
+  await frame.waitForFunction(() => __solar.bodies.every(b => b.material.uniforms.fade.value===1),
+    undefined, {timeout:3000});
+  await view("leave", {...end, rejoin:1});
+  await view("preview", pose(0, 4));
+  await send({rift:"view", mode:"sleep"});
+  await frame.waitForSelector('html[data-rift="sleep"]');
+  const draws = () => frame.evaluate(() => __solar.renderer.info.render.frame);
+  const paused = await draws();
+  await frame.waitForTimeout(170);
+  assert.equal(await draws(), paused);
+  await view("preview", pose(-1, 3));
+  await frame.waitForFunction(n => __solar.renderer.info.render.frame > n, paused, {timeout: 3000});
+  assert.deepEqual(await size(), initial);
+  assert.equal(await frame.evaluate(() => __solar.renderer.getContext().getError()), 0);
   assert.deepEqual(errors, []);
-  console.log("Passed offline play, both entrances, four viewpoints and sandbox handoff.");
+  console.log("Passed offline play, both entrances, four viewpoints, legacy and spatial camera, traveller, touch, return and sleep.");
   await page.close();
 } finally {
   await browser.close();

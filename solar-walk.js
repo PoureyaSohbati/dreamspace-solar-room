@@ -13,6 +13,26 @@ window.createSolarWalk = function(T, room, entry) {
   const gate=new T.Plane(vec(0,0,-1),0).applyMatrix4(entrance);
   const bodyClip=gate.clone(), rimClip=gate.clone();
   renderer.localClippingEnabled=true;
+  const displays=[];
+  for (const [body,parts] of room.exhibits) {
+    // Each stand shares its brass with the railings. Isolate only those
+    // materials so clearing the camera's view never dims the whole dome.
+    const copies=new Map(), materials=new Set([body.material]);
+    for (const part of parts) part.traverse(node=>{
+      const mat=node.material;
+      if (!mat) return;
+      if (!mat.isShaderMaterial && !mat.isSpriteMaterial) {
+        if (!copies.has(mat)) copies.set(mat,mat.clone());
+        node.material=copies.get(mat);
+      }
+      materials.add(node.material);
+    });
+    const stand=body.position.clone().setY(1.05);
+    const radius=body.geometry.parameters.radius + (body.name==="saturn" ? .48 : 0);
+    const pedestal=body.name==="sun" ? .44 : .11;
+    const surfaces=[...materials].map(mat=>({mat,blend:mat.transparent,write:mat.depthWrite}));
+    displays.push({body,stand,radius,pedestal,surfaces,opacity:1});
+  }
   // The outside eye looks past the near balustrade. Keep the distant wall,
   // brass rails and the rest of the dome intact.
   for (const material of trim) material.clippingPlanes=[rimClip];
@@ -43,12 +63,17 @@ window.createSolarWalk = function(T, room, entry) {
   shadow.rotation.x=-PI/2;
   stage.add(shadow);
   const light=hero.rig?.gun || hero.lamp;
+  let pool;
   if (light) {
     const halo=new T.Sprite(new T.SpriteMaterial({map,color:0xffb85a,opacity:.48,transparent:true,
       depthWrite:false,blending:T.AdditiveBlending}));
     halo.scale.setScalar(.67);
     if (hero.rig?.gun) halo.position.z=.15;
     light.add(halo);
+    pool=new T.Mesh(new T.PlaneGeometry(1.25,1.25),new T.MeshBasicMaterial({map,color:0xffad4e,
+      transparent:true,depthWrite:false,blending:T.AdditiveBlending,opacity:.2}));
+    pool.rotation.x=-PI/2;
+    stage.add(pool);
   }
   stage.traverse(obj=>{
     if (!obj.material) return;
@@ -59,6 +84,35 @@ window.createSolarWalk = function(T, room, entry) {
   function ground() {
     shadow.position.copy(feet).y=.015;
     shadow.rotation.z=-hero.root.rotation.y;
+    if (pool) light.getWorldPosition(pool.position).y=.019;
+  }
+  // Fade only objects on the finite segment between the eye and the
+  // traveller. The boom, projection and all doorway poses remain untouched.
+  const sight=new T.Line3(camera.position,vec()), nearest=vec();
+  function distance(point,h) {
+    sight.end.copy(feet).y=h;
+    return sight.closestPointToPoint(point,true,nearest).distanceTo(point);
+  }
+  function clearSightline() {
+    for (const item of displays) {
+      let opacity=1;
+      if (stage.visible) {
+        const gap=Math.min(distance(item.body.position,1.72)-item.radius,distance(item.stand,1.05)-item.pedestal);
+        opacity=.09+.91*T.MathUtils.smoothstep(gap,.11,.55);
+      }
+      if (item.opacity===opacity) continue;
+      item.opacity=opacity;
+      for (const {mat,blend,write} of item.surfaces) {
+        if (mat.isShaderMaterial) mat.uniforms.fade.value=opacity;
+        else mat.opacity=opacity;
+        const transparent=blend || opacity<1;
+        if (mat.transparent!==transparent) {
+          mat.transparent=transparent;
+          mat.depthWrite=write && !transparent;
+          mat.needsUpdate=true;
+        }
+      }
+    }
   }
   function reset() {
     stage.visible=false;
@@ -67,17 +121,14 @@ window.createSolarWalk = function(T, room, entry) {
   }
   reset();
 
-  function adopt(player) {
-    angles.setFromQuaternion(camera.quaternion,"YXZ");
-    const heading=angles.y;
-    Object.assign(player,{x:feet.x,z:feet.z,yaw:heading,pitch:angles.x});
+  function adopt(heading,pitch) {
     // Decompose the actual last camera offset, including an angled approach.
     // Rebuilding it without any input reproduces the same position and lens.
     delta.subVectors(camera.position,feet);
     const d=delta.x*sin(heading)+delta.z*cos(heading);
-    boom=d/Math.max(.01,cos(angles.x));
+    boom=d/Math.max(.01,cos(pitch));
     shoulder=delta.x*cos(heading)-delta.z*sin(heading);
-    height=delta.y+boom*sin(angles.x);
+    height=delta.y+boom*sin(pitch);
   }
   function track(space,mode,player) {
     if (mode==="leave" && !returning) {
@@ -106,19 +157,23 @@ window.createSolarWalk = function(T, room, entry) {
       time+=(returning.time-time)*k;
       bodyClip.constant+=12*k;
     }
+    // Player coordinates are in the observatory's frame even while the
+    // host owns movement. Keep view direction separate from body facing.
+    angles.setFromQuaternion(camera.quaternion,"YXZ");
+    Object.assign(player,{x:feet.x,z:feet.z,yaw:angles.y,pitch:angles.x});
     hero.update(0,speed,0,cycle,time);
     ground();
     if (mode==="play") {
       returning=null;
-      adopt(player);
+      adopt(player.yaw,player.pitch);
     }
   }
-  function follow(player,dt) {
+  function follow(player,dt,exhibit) {
     const {x,z,yaw:heading,pitch}=player;
     const dx=x-feet.x,dz=z-feet.z;
     const pace=dt ? Math.min(6.51,hypot(dx,dz)/dt) : 0;
-    if (pace>.01) {
-      const angle=atan2(dx,dz)-hero.root.rotation.y;
+    if (pace>.01 || exhibit) {
+      const angle=(exhibit ? heading+PI : atan2(dx,dz))-hero.root.rotation.y;
       hero.root.rotation.y+=atan2(sin(angle),cos(angle))*Math.min(1,dt*10);
     }
     speed+=(pace-speed)*Math.min(1,dt*8);
@@ -151,7 +206,7 @@ window.createSolarWalk = function(T, room, entry) {
     shoulder*=boom/old;
   }
   return {
-    entrance,stage,hero,custom,track,follow,reset,viewpoint,zoom,
+    entrance,stage,hero,custom,track,follow,reset,viewpoint,zoom,clearSightline,
     async prepare() {
       if (custom) await assets;
       // Compile the skin before announcing the first usable frame.

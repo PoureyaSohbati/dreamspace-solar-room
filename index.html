@@ -128,7 +128,7 @@ function makeRoom() {
     varying vec3 v, pos;
     uniform sampler2D field;
     uniform vec3 sun;
-    uniform float t;
+    uniform float t, fade;
     float noise3(vec3 p) {
       vec3 b = floor(p), f = fract(p);
       f = f*f*(3.-2.*f);
@@ -142,7 +142,7 @@ function makeRoom() {
   `;
   function paint(fragment, uniforms = {}) {
     return new T.ShaderMaterial({
-      uniforms: {field:{value:noise}, sun:{value:star}, t:time, ...uniforms},
+      uniforms: {field:{value:noise}, sun:{value:star}, t:time, fade:{value:1}, ...uniforms},
       vertexShader: `varying vec3 v, pos;
         void main() {
           v = position;
@@ -224,15 +224,17 @@ function makeRoom() {
     arch.position.y=6.7;
     arch.rotation.y = (i+.5)*pi/8+pi/2;
   }
-  drum(1.7,.17,.08,enamel); drum(1.61,.045,.185,trim); drum(1.5,.13,.27,dark);
-  drum(1.51,.025,.345,highlight); drum(1.42,.076,.395,enamel);
-  for (const r of [.28,.46,.91,1.35]) band(r,.023,.44,highlight);
-  drum(.44,.2,.54,trim);
-  drum(.265,.77,1.0,enamel); drum(.28,.055,1.31,highlight);
-  drum(.39,.06,1.4,trim);
-  const border = mesh(new T.TorusGeometry(2.25,.021,7,160),gold);
+  const pedestal = new T.Group();
+  scene.add(pedestal);
+  drum(1.7,.17,.08,enamel,pedestal); drum(1.61,.045,.185,trim,pedestal); drum(1.5,.13,.27,dark,pedestal);
+  drum(1.51,.025,.345,highlight,pedestal); drum(1.42,.076,.395,enamel,pedestal);
+  for (const r of [.28,.46,.91,1.35]) band(r,.023,.44,highlight,pedestal);
+  drum(.44,.2,.54,trim,pedestal);
+  drum(.265,.77,1.0,enamel,pedestal); drum(.28,.055,1.31,highlight,pedestal);
+  drum(.39,.06,1.4,trim,pedestal);
+  const border = mesh(new T.TorusGeometry(2.25,.021,7,160),gold,pedestal);
   border.position.copy(star); border.rotation.y = -.26;
-  const dial = mesh(new T.TorusGeometry(2.35,.013,7,160),highlight);
+  const dial = mesh(new T.TorusGeometry(2.35,.013,7,160),highlight,pedestal);
   dial.position.copy(star); dial.rotation.set(.77,.26,.45);
 
   function planet(name, center, radius, material, tilt = 0) {
@@ -256,7 +258,7 @@ function makeRoom() {
       c=mix(c,vec3(1.,.81,.17),smoothstep(.49,.78,gas));
       c+=vec3(.22,.41,.31)*smoothstep(.58,.78,gas)*lace;
       c+=vec3(.86,.71,.35)*pow(rim,2.5);
-      gl_FragColor=vec4(c,1.);
+      gl_FragColor=vec4(c,fade);
     }
   `));
   const glowCanvas = document.createElement("canvas");
@@ -274,7 +276,7 @@ function makeRoom() {
     const a = i*2.39+.2, h = random()*.36+.23;
     const point = (ang,r,z) => new T.Vector3(Math.sin(ang)*r,Math.cos(ang)*r,z);
     const path = new T.CubicBezierCurve3(point(a-.09,1.69,0),point(a-.19,1.74+h,.05),point(a+.19,1.74+h,-.09),point(a+.09,1.69,0));
-    const flare = mesh(new T.TubeGeometry(path,24,.009,4,false),highlight);
+    const flare = mesh(new T.TubeGeometry(path,24,.009,4,false),highlight,pedestal);
     flare.position.copy(star);
   }
 
@@ -316,7 +318,7 @@ function makeRoom() {
         }
         c += air*pow(1.-e,2.8)*(.39+.64*max(0.,lit));
         c += vec3(.69,.43,.18)*pow(max(dot(eye,reflect(-l,n)),0.),23.);
-        gl_FragColor=vec4(c,1.);
+        gl_FragColor=vec4(c,fade);
       }
     `,{kind:{value:kind},center:{value:center}});
     return planet(["earth","saturn","mars"][kind],center,radius,material,tilt);
@@ -333,13 +335,15 @@ function makeRoom() {
       float gap=smoothstep(.014,.03,abs(r-1.68)) * smoothstep(.005,.016,abs(r-1.83));
       float shade=smoothstep(.09,.53,length(cross(normalize(sun-center),pos-center))-.58);
       vec3 c=mix(vec3(.51,.32,.21),vec3(1.,.89,.69),density)*(.58+.46*shade);
-      gl_FragColor=vec4(c, (.8+.14*sin(15.*r))*gap);
+      gl_FragColor=vec4(c, (.8+.14*sin(15.*r))*gap*fade);
     }
   `,{center:{value:saturn.position}}));
   rings.material.transparent=true; rings.material.side=T.DoubleSide; rings.material.depthWrite=false;
   rings.rotation.set(-.91,0,.31,"ZYX"); rings.position.copy(saturn.position);
+  const exhibits = new Map([[light,[pedestal,corona]],[saturn,[rings]],[earth,[moon]],[mars,[]]]);
   for (const body of [earth,saturn,mars]) {
     const base = new T.Group();
+    exhibits.get(body).push(base);
     base.position.set(body.position.x,0,body.position.z);
     scene.add(base);
     drum(.43,.09,.045,enamel,base);
@@ -364,7 +368,7 @@ function makeRoom() {
     moon.position.set(1.14*Math.cos(a),.37*Math.sin(a)-.33,1.14*Math.sin(a)).add(earth.position);
     renderer.render(scene,camera);
   }
-  return {camera,draw,bodies,renderer,scene,sizeForFrame, trim:[enamel,trim,highlight,gold]};
+  return {camera,draw,bodies,exhibits,renderer,scene,sizeForFrame, trim:[enamel,trim,highlight,gold]};
 }
 
 async function start() {
@@ -384,7 +388,7 @@ async function start() {
   const preview = {...home, pitch:home.pitch+.047, z:home.z+.21};
   const keys = new Set();
   let phase = root.dataset.rift, amount = embedded ? 0 : 1, ready = false;
-  let last = 0, elapsed = 0, drag, moveTouch, trip, leaving;
+  let last = 0, elapsed = 0, drag, moveTouch, trip, leaving, selected;
   let spatial = false, firstStep = false, changed = true, ticket = 0, prepared = false;
   const controlsFor = [...controls.querySelectorAll("[data-view]")];
   function markView(name) {
@@ -401,6 +405,7 @@ async function start() {
   }
   function travel(name) {
     if (phase !== "play") return;
+    selected=name;
     markView(name);
     controls.classList.add("used");
     const target = spatial ? walker.viewpoint(name) : viewpoints[name];
@@ -412,6 +417,7 @@ async function start() {
   const clear = () => { keys.clear(); drag = moveTouch = null; };
   function useMovement() {
     trip=null;
+    selected=null;
     markView("free");
     controls.classList.add("used");
   }
@@ -500,6 +506,7 @@ async function start() {
     if (previous==="play" && mode!=="play") {
       leaving={...player};
       trip=null;
+      selected=null;
       clear();
     }
     phase=root.dataset.rift=mode;
@@ -540,7 +547,7 @@ async function start() {
     if (!reduced.matches) elapsed+=dt;
     if (phase==="play" && !firstStep) {
       walk(dt);
-      if (spatial) walker.follow(player,dt);
+      if (spatial) walker.follow(player,dt,!trip && selected);
     }
     firstStep=false;
     if (!spatial) {
@@ -554,6 +561,7 @@ async function start() {
       camera.fov=mix(48,59,amount)+portrait*16;
       camera.updateProjectionMatrix();
     }
+    walker?.clearSightline();
     draw(elapsed);
     if (!ready) {
       ready=true; root.dataset.ready="true";
