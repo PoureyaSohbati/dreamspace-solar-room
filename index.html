@@ -179,7 +179,9 @@ function makeRoom() {
   scene.add(stars);
 
   // The floor and brass meridians give the walk a clear horizon and scale.
-  const floor = mesh(new T.CircleGeometry(10.3, 128), paint(`
+  // The trailing camera can sit beyond the wall. Extend the floor under
+  // that eye so the sky cannot show through the near edge of the walkway.
+  const floor = mesh(new T.CircleGeometry(embedded ? 18.5 : 10.3, 128), paint(`
     void main() {
       vec2 p = pos.xz;
       float r = length(p), a = atan(p.y,p.x);

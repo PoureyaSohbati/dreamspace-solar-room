@@ -202,7 +202,7 @@ window.createSolarWalk = function(T, room, entry) {
   }
   function zoom(factor) {
     const old=boom;
-    boom=clamp(old*factor,2.4,7.4);
+    boom=clamp(old*factor,2,7.4);
     shoulder*=boom/old;
   }
   return {
