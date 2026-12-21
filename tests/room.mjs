@@ -6,6 +6,9 @@ import { PerspectiveCamera } from "three";
 
 const file = new URL("../dist/Solar-room.html", import.meta.url);
 const manifest = JSON.parse(await readFile(new URL("../rift.json", import.meta.url), "utf8"));
+// Optional end-to-end check with a developer-supplied traveller fixture.
+// Normal checks have no dependency on Dreamspace or any character assets.
+const sample = process.env.TRAVELLER_GLB && await readFile(process.env.TRAVELLER_GLB, "base64");
 assert.equal(manifest.entry, "index.html");
 assert.ok(existsSync(new URL("../" + manifest.entry, import.meta.url)));
 
@@ -31,19 +34,30 @@ try {
 
   await page.goto("about:blank");
   await page.addInitScript(() => { if (self !== top) window.__riftTest = true; });
-  await page.evaluate(html => {
+  await page.evaluate(({html,sample}) => {
     const frame = document.createElement("iframe");
     frame.name = "dreamspace-portal";
     frame.setAttribute("sandbox", "allow-scripts");
     window.events = [];
     addEventListener("message", e => {
-      if (e.source === frame.contentWindow) events.push(e.data);
+      if (e.source !== frame.contentWindow) return;
+      events.push(e.data);
+      if (e.data?.rift !== "loading") return;
+      window.requests = e.ports.length;
+      if (sample) {
+        const [port] = e.ports;
+        port.postMessage({rift:"traveller", v:1, pending:true});
+        const bytes = Uint8Array.from(atob(sample),c=>c.charCodeAt(0));
+        port.postMessage({rift:"traveller", v:1, model:new Blob([bytes],{type:"model/gltf-binary"})});
+        port.close();
+      }
     });
     frame.srcdoc = html;
     document.body.append(frame);
-  }, await readFile(file, "utf8"));
+  }, {html:await readFile(file, "utf8"),sample});
   await page.waitForFunction(() => events.some(e => e.rift === "ready"));
   assert.deepEqual(await page.evaluate(() => events.map(e => [e.rift, e.spatial])), [["loading", 1], ["ready", 1]]);
+  assert.deepEqual(await page.evaluate(() => [events[0].traveller,window.requests]),[1,1]);
   const [frame] = page.mainFrame().childFrames();
   assert.ok(frame);
   await frame.waitForSelector('html[data-rift="preview"][data-entry="sun"]');
@@ -82,7 +96,9 @@ try {
   };
   await view("preview", pose(-1.25, 4));
   await view("preview", pose(1.18, 3.1, .22));
-  assert.deepEqual(await frame.evaluate(() => [__solar.walker.custom, __solar.walker.stage.visible]), [false, false]);
+  assert.deepEqual(await frame.evaluate(() => [__solar.walker.custom, __solar.walker.stage.visible]), [!!sample, false]);
+  if (sample) assert.ok(await frame.evaluate(()=>__solar.walker.hero.root.getObjectByName("Lantern") &&
+    __solar.walker.hero.root.getObjectByName("Hips")?.isBone));
   const player = { x: -.65, z: -3.04, yaw: Math.PI, speed: 3.1, cycle: .42, time: 2.45 };
   const end = { ...pose(.24, .33), player };
   await send({rift:"view", mode:"enter", space:{...end, camera:[0,1,2]}});

@@ -1,6 +1,6 @@
 // One fixed floor frame for each portal. The observatory is already Y-up
 // and measured in metres, so the mapping only needs a turn and a translation.
-window.createSolarWalk = function(T, room, entry) {
+window.createSolarWalk = function(T, room, entry, shared) {
   const {camera,scene,bodies,renderer,trim}=room;
   const {sin,cos,atan2,hypot,PI}=Math;
   const {clamp}=T.MathUtils;
@@ -37,15 +37,15 @@ window.createSolarWalk = function(T, room, entry) {
   // brass rails and the rest of the dome intact.
   for (const material of trim) material.clippingPlanes=[rimClip];
 
-  // A distribution may supply its own local character factory before this
-  // file loads. No scripts, URLs or model data are accepted over messages.
+  // The shared GLB arrives before warm-up. Older hosts keep the existing
+  // local factory or the built-in guide for the entire visit.
   const manager=new T.LoadingManager();
   const assets=new Promise((resolve,reject)=>{
     manager.onLoad=resolve;
     manager.onError=()=>reject(Error("Traveller artwork failed to load."));
   });
-  const custom=typeof window.createRiftTraveller==="function";
-  const hero=custom ? window.createRiftTraveller(T,manager) : makeGuide(T);
+  const custom=!!shared || typeof window.createRiftTraveller==="function";
+  const hero=shared || (custom ? window.createRiftTraveller(T,manager) : makeGuide(T));
   const feet=hero.root.position;
   const stage=new T.Group();
   stage.add(hero.root);
@@ -208,7 +208,7 @@ window.createSolarWalk = function(T, room, entry) {
   return {
     entrance,stage,hero,custom,track,follow,reset,viewpoint,zoom,clearSightline,
     async prepare() {
-      if (custom) await assets;
+      if (!shared && custom) await assets;
       // Compile the skin before announcing the first usable frame.
       const visible=stage.visible;
       stage.visible=true;

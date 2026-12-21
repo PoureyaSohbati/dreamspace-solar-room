@@ -6,7 +6,8 @@
   "description": "A small observatory with two entrances for trying out Dreamspace transitions. The scale and orbits are illustrative.",
   "entry": "index.html",
   "version": "0.2.0",
-  "build": 2,
+  "build": 3,
+  "spatial": 1,
   "tags": [
     "observatory",
     "planets",

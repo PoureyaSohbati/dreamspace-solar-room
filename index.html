@@ -31,7 +31,10 @@
   @media(prefers-reduced-motion:reduce) { #guide { transition:none; } }
 </style>
 <script type="importmap">
-{ "imports": { "three":"https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js" } }
+{ "imports": {
+  "three":"https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"
+} }
 </script>
 </head>
 <body>
@@ -52,11 +55,12 @@
 <script src="./solar-walk.js"></script>
 <script type="module">
 import * as T from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
 // This page also runs on its own. In a door, the hub owns the camera until play.
 const root = document.documentElement;
 let receive = () => {}, releaseTouch = () => {};
-const link = RiftView.connect(data => receive(data), { heap:true, onRelease:()=>releaseTouch() });
+const link = RiftView.connect(data => receive(data), { traveller:true, heap:true, onRelease:()=>releaseTouch() });
 const { embedded } = link;
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 const canvas = document.getElementById("solar");
@@ -386,7 +390,8 @@ async function start() {
   root.dataset.entry = entry;
   const home = viewpoints[entry];
   const player = {...home};
-  const walker = embedded ? createSolarWalk(T,room,entry) : null;
+  const shared = await RiftView.traveller(T,GLTFLoader,link);
+  const walker = embedded ? createSolarWalk(T,room,entry,shared) : null;
   const preview = {...home, pitch:home.pitch+.047, z:home.z+.21};
   const keys = new Set();
   let phase = root.dataset.rift, amount = embedded ? 0 : 1, ready = false;
@@ -578,6 +583,8 @@ async function start() {
     if (document.hidden) clear();
     else {changed=true; schedule();}
   });
+  // The first pose may have arrived while the GLB was being decoded.
+  if (link.latest) receive(link.latest);
   if (walker) await walker.prepare();
   prepared=true;
   if (window.__riftTest) window.__solar={ ...room,walker,player,get spatial(){return spatial;} };
